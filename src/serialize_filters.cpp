@@ -240,7 +240,12 @@ struct FormatArgumentConverter : visitors::BaseVisitor<FormatArgument>
         {
             m_store.push_back(fmt::arg(m_name.c_str(), t));
         }
-        return fmt::detail::make_arg<FormatContext>(t);
+        // The visitor result is never consumed — the value is passed to
+        // vformat exclusively via the dynamic args store (side effect of
+        // push_back above).  fmt 11 removed detail::make_arg; a
+        // default-constructed (empty) arg satisfies the result type on
+        // every fmt version.
+        return FormatArgument();
     }
 
     const RenderContext* m_context;
