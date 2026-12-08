@@ -121,7 +121,11 @@ InternalValue Join::Filter(const InternalValue& baseVal, RenderContext& context)
         else
             result = Apply2<visitors::StringJoiner>(result, delimiter);
 
-        result = Apply2<visitors::StringJoiner>(result, val);
+        // Python's join() stringifies each item; render scalars the same
+        // way {{ }} output does so numbers/bools don't silently vanish.
+        std::string itemStr;
+        Apply<visitors::ValueRenderer<char>>(val, itemStr);
+        result = Apply2<visitors::StringJoiner>(result, InternalValue(std::move(itemStr)));
     }
 
     return result;

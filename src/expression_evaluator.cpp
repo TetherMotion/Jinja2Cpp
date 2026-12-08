@@ -69,6 +69,30 @@ InternalValue SubscriptExpression::Evaluate(RenderContext& values)
     return cur;
 }
 
+InternalValue SliceExpression::Evaluate(RenderContext& values)
+{
+    Slice slice;
+    if (m_start)
+    {
+        auto val = m_start->Evaluate(values);
+        if (!val.IsEmpty())
+            slice.start = Apply<visitors::IntegerEvaluator>(val);
+    }
+    if (m_stop)
+    {
+        auto val = m_stop->Evaluate(values);
+        if (!val.IsEmpty())
+            slice.stop = Apply<visitors::IntegerEvaluator>(val);
+    }
+    if (m_step)
+    {
+        auto val = m_step->Evaluate(values);
+        if (!val.IsEmpty())
+            slice.step = Apply<visitors::IntegerEvaluator>(val);
+    }
+    return InternalValue(std::move(slice));
+}
+
 InternalValue FilteredExpression::Evaluate(RenderContext& values)
 {
     auto origResult = m_expression->Evaluate(values);

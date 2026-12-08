@@ -262,6 +262,35 @@ private:
     std::vector<ExpressionEvaluatorPtr<Expression>> m_subscriptExprs;
 };
 
+//! Slice expression used as a subscript index (a[start:stop:step]).
+class SliceExpression : public Expression
+{
+public:
+    SliceExpression(ExpressionEvaluatorPtr<Expression> start,
+                    ExpressionEvaluatorPtr<Expression> stop,
+                    ExpressionEvaluatorPtr<Expression> step)
+        : m_start(std::move(start))
+        , m_stop(std::move(stop))
+        , m_step(std::move(step))
+    {
+    }
+
+    InternalValue Evaluate(RenderContext& values) override;
+
+    bool IsEqual(const IComparable& other) const override
+    {
+        auto* otherPtr = dynamic_cast<const SliceExpression*>(&other);
+        if (!otherPtr)
+            return false;
+        return m_start == otherPtr->m_start && m_stop == otherPtr->m_stop && m_step == otherPtr->m_step;
+    }
+
+private:
+    ExpressionEvaluatorPtr<Expression> m_start;
+    ExpressionEvaluatorPtr<Expression> m_stop;
+    ExpressionEvaluatorPtr<Expression> m_step;
+};
+
 class FilteredExpression : public Expression
 {
 public:

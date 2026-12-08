@@ -19,6 +19,7 @@
 
 #include <nonstd/string_view.hpp>
 #include <nonstd/variant.hpp>
+#include <nonstd/optional.hpp>
 
 #include <functional>
 
@@ -100,6 +101,23 @@ using ValueRef = ReferenceWrapper<const Value>;
 using TargetString = nonstd::variant<std::string, std::wstring>;
 using TargetStringView = nonstd::variant<nonstd::string_view, nonstd::wstring_view>;
 
+//! Python-style slice bounds used by subscript expressions (a[start:stop:step]).
+struct Slice
+{
+    nonstd::optional<int64_t> start;
+    nonstd::optional<int64_t> stop;
+    nonstd::optional<int64_t> step;
+};
+
+inline bool operator==(const Slice& lhs, const Slice& rhs)
+{
+    return lhs.start == rhs.start && lhs.stop == rhs.stop && lhs.step == rhs.step;
+}
+inline bool operator!=(const Slice& lhs, const Slice& rhs)
+{
+    return !(lhs == rhs);
+}
+
 class ListAdapter;
 class MapAdapter;
 class RenderContext;
@@ -123,7 +141,8 @@ using InternalValueData = nonstd::variant<
     MapAdapter,
     RecursiveWrapper<KeyValuePair>,
     RecursiveWrapper<Callable>,
-    std::shared_ptr<IRendererBase>>;
+    std::shared_ptr<IRendererBase>,
+    Slice>;
 
 
 using InternalValueRef = ReferenceWrapper<InternalValue>;

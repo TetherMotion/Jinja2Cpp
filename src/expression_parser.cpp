@@ -499,17 +499,33 @@ ExpressionParser::ParseResult<ExpressionEvaluatorPtr<Expression>> ExpressionPars
             auto valueName = AsString(tok.value);
             indexExpr = std::make_shared<ConstantExpression>(InternalValue(valueName));
         }
+        else if (lexer.EatIfEqual(':'))
+        {
+            // Slice with empty start: a[:stop(:step)]
+            indexExpr = ParseSliceParts(lexer, ExpressionEvaluatorPtr<Expression>());
+            if (!indexExpr)
+                return indexExpr.get_unexpected();
+        }
         else
         {
             auto expr = ParseFullExpression(lexer);
 
             if (!expr)
                 return expr.get_unexpected();
+            else if (lexer.EatIfEqual(':'))
+            {
+                // Slice: a[start:stop(:step)]
+                indexExpr = ParseSliceParts(lexer, *expr);
+                if (!indexExpr)
+                    return indexExpr.get_unexpected();
+            }
             else
+            {
                 indexExpr = *expr;
 
-            if (!lexer.EatIfEqual(']', &tok))
-                return MakeParseError(ErrorCode::ExpectedSquareBracket, lexer.PeekNextToken());
+                if (!lexer.EatIfEqual(']', &tok))
+                    return MakeParseError(ErrorCode::ExpectedSquareBracket, lexer.PeekNextToken());
+            }
         }
 
         result->AddIndex(*indexExpr);
@@ -518,6 +534,38 @@ ExpressionParser::ParseResult<ExpressionEvaluatorPtr<Expression>> ExpressionPars
     lexer.ReturnToken();
 
     return result;
+}
+
+ExpressionParser::ParseResult<ExpressionEvaluatorPtr<Expression>> ExpressionParser::ParseSliceParts(LexScanner& lexer, ExpressionEvaluatorPtr<Expression> start)
+{
+    ExpressionEvaluatorPtr<Expression> stop;
+    ExpressionEvaluatorPtr<Expression> step;
+
+    Token tok = lexer.PeekNextToken();
+    if (tok != ':' && tok != ']')
+    {
+        auto expr = ParseFullExpression(lexer);
+        if (!expr)
+            return expr.get_unexpected();
+        stop = *expr;
+    }
+
+    if (lexer.EatIfEqual(':'))
+    {
+        tok = lexer.PeekNextToken();
+        if (tok != ']')
+        {
+            auto expr = ParseFullExpression(lexer);
+            if (!expr)
+                return expr.get_unexpected();
+            step = *expr;
+        }
+    }
+
+    if (!lexer.EatIfEqual(']'))
+        return MakeParseError(ErrorCode::ExpectedSquareBracket, lexer.PeekNextToken());
+
+    return std::make_shared<SliceExpression>(start, stop, step);
 }
 
 ExpressionParser::ParseResult<ExpressionEvaluatorPtr<ExpressionFilter>> ExpressionParser::ParseFilterExpression(LexScanner& lexer)

@@ -178,6 +178,7 @@ struct ValueRendererBase
     void operator()(const Callable&) const {}
     void operator()(const UserCallable&) const {}
     void operator()(const std::shared_ptr<IRendererBase>) const {}
+    void operator()(const Slice&) const {}
     template<typename T>
     void operator()(const boost::recursive_wrapper<T>&) const {}
     template<typename T>
@@ -347,7 +348,8 @@ struct ValueRenderer<char> : ValueRendererBase<char>
     }
     void operator() (bool val) const
     {
-        m_os->append(val ? "true" : "false");
+        // Match Python/Jinja2 rendering of booleans.
+        m_os->append(val ? "True" : "False");
     }
 };
 
@@ -370,8 +372,8 @@ struct ValueRenderer<wchar_t> : ValueRendererBase<wchar_t>
     }
     void operator() (bool val) const
     {
-        // fmt::format_to(GetOs(), L"{}", (const wchar_t*)(val ? "true" : "false"));
-        m_os->append(val ? L"true" : L"false");
+        // Match Python/Jinja2 rendering of booleans.
+        m_os->append(val ? L"True" : L"False");
     }
 };
 

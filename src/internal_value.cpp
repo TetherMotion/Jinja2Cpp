@@ -114,6 +114,78 @@ bool InternalValue::IsEqual(const InternalValue &other) const
 InternalValue Value2IntValue(const Value& val);
 InternalValue Value2IntValue(Value&& val);
 
+namespace
+{
+
+//! Compute Python slice.indices() semantics for a sequence of length len.
+bool SliceIndices(int64_t len, const Slice& slice, int64_t& start, int64_t& stop, int64_t& step)
+{
+    step = slice.step.value_or(1);
+    if (step == 0)
+        return false;
+
+    int64_t lower, upper;
+    if (step < 0)
+    {
+        lower = -1;
+        upper = len - 1;
+    }
+    else
+    {
+        lower = 0;
+        upper = len;
+    }
+
+    auto clamp = [&](int64_t v) {
+        if (v < lower) return lower;
+        if (v > upper) return upper;
+        return v;
+    };
+
+    if (slice.start)
+    {
+        int64_t v = *slice.start;
+        if (v < 0)
+            v += len;
+        start = clamp(v);
+    }
+    else
+    {
+        start = step < 0 ? upper : lower;
+    }
+
+    if (slice.stop)
+    {
+        int64_t v = *slice.stop;
+        if (v < 0)
+            v += len;
+        stop = clamp(v);
+    }
+    else
+    {
+        stop = step < 0 ? lower : upper;
+    }
+
+    return true;
+}
+
+template<typename T>
+void AppendSlicedRange(InternalValueList& out, std::vector<T>&& items, int64_t start, int64_t stop, int64_t step)
+{
+    if (step > 0)
+    {
+        for (int64_t i = start; i < stop; i += step)
+            out.push_back(std::move(items[static_cast<size_t>(i)]));
+    }
+    else
+    {
+        for (int64_t i = start; i > stop; i += step)
+            out.push_back(std::move(items[static_cast<size_t>(i)]));
+    }
+}
+
+} // namespace
+
 struct SubscriptionVisitor : public visitors::BaseVisitor<>
 {
     using BaseVisitor<>::operator();
@@ -175,6 +247,58 @@ struct SubscriptionVisitor : public visitors::BaseVisitor<>
         return TargetString(std::move(result));
     }
 
+    InternalValue operator()(const ListAdapter& values, const Slice& slice) const
+    {
+        auto items = values.ToValueList();
+        const int64_t len = static_cast<int64_t>(items.size());
+        int64_t start, stop, step;
+        if (!SliceIndices(len, slice, start, stop, step))
+            return InternalValue();
+
+        InternalValueList out;
+        AppendSlicedRange(out, std::move(items), start, stop, step);
+        return InternalValue(ListAdapter::CreateAdapter(std::move(out)));
+    }
+
+    template<typename CharT>
+    InternalValue operator()(const std::basic_string<CharT>& str, const Slice& slice) const
+    {
+        const int64_t len = static_cast<int64_t>(str.size());
+        int64_t start, stop, step;
+        if (!SliceIndices(len, slice, start, stop, step))
+            return InternalValue();
+
+        std::basic_string<CharT> out;
+        if (step > 0)
+        {
+            for (int64_t i = start; i < stop; i += step)
+                out.push_back(str[static_cast<size_t>(i)]);
+        }
+        else
+        {
+            for (int64_t i = start; i > stop; i += step)
+                out.push_back(str[static_cast<size_t>(i)]);
+        }
+        return TargetString(std::move(out));
+    }
+
+    // NOTE: non-template overloads are required here — a templated
+    // basic_string_view<CharT> overload loses partial ordering against
+    // BaseVisitor's (T&&, U&&) catch-all for class-type second arguments.
+    // The delegated call must also pass an lvalue: an rvalue string binds
+    // better to the catch-all's forwarding reference.
+    InternalValue operator()(const nonstd::string_view& str, const Slice& slice) const
+    {
+        const std::string tmp(str.begin(), str.end());
+        return (*this)(tmp, slice);
+    }
+
+    InternalValue operator()(const nonstd::wstring_view& str, const Slice& slice) const
+    {
+        const std::wstring tmp(str.begin(), str.end());
+        return (*this)(tmp, slice);
+    }
+
     template<typename CharT>
     InternalValue operator()(const KeyValuePair& values, const std::basic_string<CharT>& fieldName) const
     {
@@ -201,6 +325,13 @@ struct SubscriptionVisitor : public visitors::BaseVisitor<>
 
 InternalValue Subscript(const InternalValue& val, const InternalValue& subscript, RenderContext* values)
 {
+    // Subscripting an undefined value raises an error, matching upstream
+    // Jinja2's UndefinedError on chained access (e.g. `printer.missing.f`).
+    // A bare undefined value itself (e.g. `printer.missing is defined`)
+    // never reaches this path and remains non-erroring.
+    if (val.IsEmpty())
+        throw std::runtime_error("'undefined' has no attribute or item");
+
     static const std::string callOperName = "value()";
     auto result = Apply2<SubscriptionVisitor>(val, subscript);
 
@@ -917,6 +1048,7 @@ struct OutputValueConvertor
     result_t operator()(const Callable&) const { return result_t(); }
     result_t operator()(const UserCallable&) const { return result_t(); }
     result_t operator()(const std::shared_ptr<IRendererBase>&) const { return result_t(); }
+    result_t operator()(const Slice&) const { return result_t(); }
 
     template<typename T>
     result_t operator()(const RecWrapper<T>& val) const

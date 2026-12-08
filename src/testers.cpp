@@ -280,6 +280,34 @@ bool ValueTester::Test(const InternalValue& baseVal, RenderContext& context)
 
                     return seq.find(substring) != std::string::npos;
                 });
+        } else if (seqKind == ValueKind::Map) {
+            // 'x in mapping' -> key membership (Python dict semantics).
+            // Membership probes may throw (e.g. lazy printer-object
+            // lookups); treat failures as non-membership, matching
+            // upstream GetStatusWrapper.__contains__.
+            auto* map = GetIf<MapAdapter>(&seq);
+            if (map != nullptr)
+            {
+                result = ApplyStringConverter(baseVal, [&](const auto& keyView) -> bool {
+                    using ViewT = std::decay_t<decltype(keyView)>;
+                    if constexpr (std::is_same<typename ViewT::value_type, char>::value)
+                    {
+                        std::string key(keyView.begin(), keyView.end());
+                        try
+                        {
+                            return map->HasValue(key);
+                        }
+                        catch (...)
+                        {
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        return false;
+                    }
+                });
+            }
         }
         break;
     }
