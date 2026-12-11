@@ -563,13 +563,20 @@ private:
     size_t StripBlockRight(TextBlockInfo& /* currentBlockInfo */, size_t position, bool trimBlocks)
     {
         bool doTrim = trimBlocks;
+        bool doTotalStrip = false;
 
         size_t newPos = position + 2;
 
         if ((m_currentBlockInfo.type != TextBlockType::RawText) && position != 0)
         {
             auto ctrlChar = (*m_template)[position - 1];
-            doTrim = ctrlChar == '-' ? true : (ctrlChar == '+' ? false : doTrim);
+            if (ctrlChar == '-')
+            {
+                doTrim = true;
+                doTotalStrip = true;
+            }
+            else if (ctrlChar == '+')
+                doTrim = false;
         }
 
         if (doTrim)
@@ -578,7 +585,7 @@ private:
             for (; newPos < m_template->size(); ++newPos)
             {
                 auto ch = (*m_template)[newPos];
-                if (ch == '\n')
+                if (!doTotalStrip && ch == '\n')
                 {
                     ++newPos;
                     break;

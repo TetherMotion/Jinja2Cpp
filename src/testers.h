@@ -63,14 +63,22 @@ class ValueTester : public TesterBase
 public:
     enum Mode
     {
+        IsBooleanMode,
+        IsCallableMode,
         IsDefinedMode,
+        IsDivisibleByMode,
         IsEvenMode,
+        IsFilterMode,
+        IsFloatMode,
         IsInMode,
+        IsIntegerMode,
         IsIterableMode,
         IsLowerMode,
         IsMappingMode,
+        IsNoneMode,
         IsNumberMode,
         IsOddMode,
+        IsSameAsMode,
         IsSequenceMode,
         IsStringMode,
         IsUndefinedMode,

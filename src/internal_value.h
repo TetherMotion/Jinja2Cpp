@@ -142,7 +142,8 @@ using InternalValueData = nonstd::variant<
     RecursiveWrapper<KeyValuePair>,
     RecursiveWrapper<Callable>,
     std::shared_ptr<IRendererBase>,
-    Slice>;
+    Slice,
+    NoneValue>;
 
 
 using InternalValueRef = ReferenceWrapper<InternalValue>;

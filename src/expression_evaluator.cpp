@@ -109,7 +109,7 @@ BinaryExpression::BinaryExpression(BinaryExpression::Operation oper, ExpressionE
     , m_leftExpr(leftExpr)
     , m_rightExpr(rightExpr)
 {
-    if (m_oper == In)
+    if (m_oper == In || m_oper == NotIn)
     {
         CallParamsInfo params;
         params.kwParams["seq"] = rightExpr;
@@ -120,27 +120,27 @@ BinaryExpression::BinaryExpression(BinaryExpression::Operation oper, ExpressionE
 InternalValue BinaryExpression::Evaluate(RenderContext& context)
 {
     InternalValue leftVal = m_leftExpr->Evaluate(context);
-    InternalValue rightVal = m_oper == In ? InternalValue() : m_rightExpr->Evaluate(context);
+
+    // Python 'and'/'or' return the deciding operand, not a bool, and
+    // short-circuit the right-hand side.
+    if (m_oper == LogicalAnd)
+    {
+        if (!ConvertToBool(leftVal))
+            return leftVal;
+        return m_rightExpr->Evaluate(context);
+    }
+    if (m_oper == LogicalOr)
+    {
+        if (ConvertToBool(leftVal))
+            return leftVal;
+        return m_rightExpr->Evaluate(context);
+    }
+
+    InternalValue rightVal = m_oper == In || m_oper == NotIn ? InternalValue() : m_rightExpr->Evaluate(context);
     InternalValue result;
 
     switch (m_oper)
     {
-    case jinja2::BinaryExpression::LogicalAnd:
-    {
-        bool left = ConvertToBool(leftVal);
-        if (left)
-            left = ConvertToBool(rightVal);
-        result = static_cast<bool>(left);
-        break;
-    }
-    case jinja2::BinaryExpression::LogicalOr:
-    {
-        bool left = ConvertToBool(leftVal);
-        if (!left)
-            left = ConvertToBool(rightVal);
-        result = static_cast<bool>(left);
-        break;
-    }
     case jinja2::BinaryExpression::LogicalEq:
     case jinja2::BinaryExpression::LogicalNe:
     case jinja2::BinaryExpression::LogicalGt:
@@ -159,6 +159,11 @@ InternalValue BinaryExpression::Evaluate(RenderContext& context)
     case jinja2::BinaryExpression::In:
     {
         result = m_inTester->Test(leftVal, context);
+        break;
+    }
+    case jinja2::BinaryExpression::NotIn:
+    {
+        result = !m_inTester->Test(leftVal, context);
         break;
     }
     case jinja2::BinaryExpression::StringConcat:
@@ -224,8 +229,9 @@ InternalValue ExpressionFilter::Evaluate(const InternalValue& baseVal, RenderCon
     return m_filter->Filter(baseVal, context);
 }
 
-IsExpression::IsExpression(ExpressionEvaluatorPtr<> value, const std::string& tester, CallParamsInfo params)
+IsExpression::IsExpression(ExpressionEvaluatorPtr<> value, const std::string& tester, CallParamsInfo params, bool negated)
     : m_value(value)
+    , m_negated(negated)
 {
     m_tester = CreateTester(tester, std::move(params));
     if (!m_tester)
@@ -234,7 +240,8 @@ IsExpression::IsExpression(ExpressionEvaluatorPtr<> value, const std::string& te
 
 InternalValue IsExpression::Evaluate(RenderContext& context)
 {
-    return m_tester->Test(m_value->Evaluate(context), context);
+    bool result = m_tester->Test(m_value->Evaluate(context), context);
+    return m_negated ? !result : result;
 }
 
 bool IfExpression::Evaluate(RenderContext& context)
@@ -365,7 +372,11 @@ InternalValue CallExpression::CallGlobalRange(RenderContext& values)
     }
 
     auto distance = stop - start;
+    // Python range() count is ceil(distance/step) for same-sign
+    // distance/step, else empty.
     auto items_count = distance / step;
+    if (distance % step != 0 && ((distance > 0) == (step > 0)))
+        items_count += 1;
     items_count = items_count < 0 ? 0 : static_cast<size_t>(items_count);
 
     return ListAdapter::CreateAdapter(static_cast<size_t>(items_count),

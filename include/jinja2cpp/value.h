@@ -33,6 +33,25 @@ inline bool operator==(const EmptyValue& lhs, const EmptyValue& rhs)
     return true;
 }
 
+//! Python-style 'none' literal value.  Distinct from \ref EmptyValue:
+//! 'none' is a *defined* value that is falsy, while EmptyValue models
+//! Jinja2's Undefined (missing names, failed lookups).
+struct NoneValue
+{
+};
+
+inline bool operator==(const NoneValue& lhs, const NoneValue& rhs)
+{
+    (void)lhs;
+    (void)rhs;
+    return true;
+}
+
+inline bool operator!=(const NoneValue& lhs, const NoneValue& rhs)
+{
+    return !(lhs == rhs);
+}
+
 class Value;
 
 /*!
@@ -210,7 +229,8 @@ public:
         RecWrapper<ValuesMap>,
         GenericList,
         GenericMap,
-        RecWrapper<UserCallable>
+        RecWrapper<UserCallable>,
+        NoneValue
      >;
 
     template<typename T, typename ... L>

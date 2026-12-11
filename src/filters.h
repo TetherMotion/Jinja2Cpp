@@ -404,6 +404,7 @@ public:
         ToFloatMode,
         ToIntMode,
         ToListMode,
+        ToStringMode,
         AbsMode,
         RoundMode,
     };
@@ -423,6 +424,23 @@ public:
     }
 private:
     Mode m_mode;
+};
+
+class Passthrough : public FilterBase
+{
+public:
+    Passthrough(FilterParams params);
+
+    InternalValue Filter(const InternalValue& baseVal, RenderContext& context) override;
+    bool IsEqual(const IComparable& other) const override
+    {
+        auto* value = dynamic_cast<const Passthrough*>(&other);
+        if (!value)
+            return false;
+        if (m_args != value->m_args)
+            return false;
+        return true;
+    }
 };
 
 class XmlAttrFilter : public FilterBase

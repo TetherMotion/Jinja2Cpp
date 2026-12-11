@@ -25,6 +25,7 @@ struct ValueRenderer
                 (val ? UNIVERSAL_STR("True").GetValue<CharT>(): UNIVERSAL_STR("False").GetValue<CharT>()));
     }
     void operator()(const jinja2::EmptyValue&) const { fmt::format_to(ctx->out(), UNIVERSAL_STR("").GetValue<CharT>()); }
+    void operator()(const jinja2::NoneValue&) const { fmt::format_to(ctx->out(), UNIVERSAL_STR("None").GetValue<CharT>()); }
     template<typename CharU>
     void operator()(const std::basic_string<CharU>& val) const
     {

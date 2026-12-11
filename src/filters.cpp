@@ -41,6 +41,7 @@ std::unordered_map<std::string, ExpressionFilter::FilterFactoryFn> s_filters = {
     { "default", &FilterFactory<filters::Default>::Create },
     { "d", &FilterFactory<filters::Default>::Create },
     { "dictsort", &FilterFactory<filters::DictSort>::Create },
+    { "e", FilterFactory<filters::StringConverter>::MakeCreator(filters::StringConverter::EscapeHtmlMode) },
     { "escape", FilterFactory<filters::StringConverter>::MakeCreator(filters::StringConverter::EscapeHtmlMode) },
     { "escapecpp", FilterFactory<filters::StringConverter>::MakeCreator(filters::StringConverter::EscapeCppMode) },
     { "first", FilterFactory<filters::SequenceAccessor>::MakeCreator(filters::SequenceAccessor::FirstItemMode) },
@@ -62,11 +63,13 @@ std::unordered_map<std::string, ExpressionFilter::FilterFactoryFn> s_filters = {
     { "rejectattr", FilterFactory<filters::Tester>::MakeCreator(filters::Tester::RejectAttrMode) },
     { "replace", FilterFactory<filters::StringConverter>::MakeCreator(filters::StringConverter::ReplaceMode) },
     { "round", FilterFactory<filters::ValueConverter>::MakeCreator(filters::ValueConverter::RoundMode) },
+    { "safe", &FilterFactory<filters::Passthrough>::Create },
     { "reverse", FilterFactory<filters::SequenceAccessor>::MakeCreator(filters::SequenceAccessor::ReverseMode) },
     { "select", FilterFactory<filters::Tester>::MakeCreator(filters::Tester::SelectMode) },
     { "selectattr", FilterFactory<filters::Tester>::MakeCreator(filters::Tester::SelectAttrMode) },
     { "slice", FilterFactory<filters::Slice>::MakeCreator(filters::Slice::SliceMode) },
     { "sort", &FilterFactory<filters::Sort>::Create },
+    { "string", FilterFactory<filters::ValueConverter>::MakeCreator(filters::ValueConverter::ToStringMode) },
     { "striptags", FilterFactory<filters::StringConverter>::MakeCreator(filters::StringConverter::StriptagsMode) },
     { "sum", FilterFactory<filters::SequenceAccessor>::MakeCreator(filters::SequenceAccessor::SumItemsMode) },
     { "title", FilterFactory<filters::StringConverter>::MakeCreator(filters::StringConverter::TitleMode) },
@@ -426,6 +429,33 @@ InternalValue Random::Filter(const InternalValue&, RenderContext&)
     return InternalValue();
 }
 
+namespace
+{
+// Python len() works on strings as well as sized containers.
+struct StringLengthGetter : visitors::BaseVisitor<nonstd::optional<size_t>>
+{
+    using BaseVisitor::operator();
+
+    template<typename CharT>
+    nonstd::optional<size_t> operator()(const std::basic_string<CharT>& str) const
+    {
+        return str.size();
+    }
+
+    template<typename CharT>
+    nonstd::optional<size_t> operator()(const nonstd::basic_string_view<CharT>& str) const
+    {
+        return str.size();
+    }
+
+    template<typename T>
+    nonstd::optional<size_t> operator()(const T&) const
+    {
+        return nonstd::nullopt;
+    }
+};
+} // namespace
+
 SequenceAccessor::SequenceAccessor(FilterParams params, SequenceAccessor::Mode mode)
     : m_mode(mode)
 {
@@ -456,6 +486,20 @@ SequenceAccessor::SequenceAccessor(FilterParams params, SequenceAccessor::Mode m
 InternalValue SequenceAccessor::Filter(const InternalValue& baseVal, RenderContext& context)
 {
     InternalValue result;
+
+    if (m_mode == LengthMode)
+    {
+        // Python len() also covers mappings and strings; ConvertToList
+        // is strict and rejects both.
+        if (const auto* map = GetIf<MapAdapter>(&baseVal))
+        {
+            result = InternalValue(static_cast<int64_t>(map->GetSize()));
+            return result;
+        }
+        auto strLen = Apply<StringLengthGetter>(baseVal);
+        if (strLen)
+            return InternalValue(static_cast<int64_t>(*strLen));
+    }
 
     bool isConverted = false;
     ListAdapter list = ConvertToList(baseVal, isConverted);
@@ -826,6 +870,7 @@ ValueConverter::ValueConverter(FilterParams params, ValueConverter::Mode mode)
             ParseParams({ { "default"s, false }, { "base"s, false, static_cast<int64_t>(10) } }, params);
             break;
         case ToListMode:
+        case ToStringMode:
         case AbsMode:
             break;
         case RoundMode:
@@ -833,6 +878,45 @@ ValueConverter::ValueConverter(FilterParams params, ValueConverter::Mode mode)
             break;
     }
 }
+
+Passthrough::Passthrough(FilterParams params)
+{
+    ParseParams({}, params);
+}
+
+InternalValue Passthrough::Filter(const InternalValue& baseVal, RenderContext& /*context*/)
+{
+    // No autoescaping in jinja2cpp, so 'safe' is the identity filter.
+    return baseVal;
+}
+
+/// Python str() semantics for the |string filter: strings pass through
+/// unchanged, everything else renders via repr() rules.
+struct PyStrVisitor : visitors::BaseVisitor<InternalValue>
+{
+    using BaseVisitor::operator();
+
+    template<typename CharT>
+    InternalValue operator()(const std::basic_string<CharT>& str) const
+    {
+        return InternalValue(TargetString(std::basic_string<CharT>(str)));
+    }
+
+    template<typename CharT>
+    InternalValue operator()(const nonstd::basic_string_view<CharT>& str) const
+    {
+        return InternalValue(TargetString(std::basic_string<CharT>(str.begin(), str.end())));
+    }
+
+    template<typename T>
+    InternalValue operator()(const T& val) const
+    {
+        std::string s;
+        visitors::PyReprVisitor pv(&s);
+        pv(val);
+        return InternalValue(TargetString(std::move(s)));
+    }
+};
 
 struct ConverterParams
 {
@@ -850,6 +934,20 @@ struct ValueConverterImpl : visitors::BaseVisitor<>
     ValueConverterImpl(ConverterParams params)
         : m_params(std::move(params))
     {
+    }
+
+    InternalValue operator()(bool val) const
+    {
+        switch (m_params.mode)
+        {
+            case ValueConverter::ToFloatMode:
+                return InternalValue(val ? 1.0 : 0.0);
+            case ValueConverter::ToIntMode:
+                return InternalValue(static_cast<int64_t>(val ? 1 : 0));
+            default:
+                break;
+        }
+        return InternalValue();
     }
 
     InternalValue operator()(int64_t val) const
@@ -892,15 +990,27 @@ struct ValueConverterImpl : visitors::BaseVisitor<>
             {
                 auto method = AsString(m_params.roundMethod);
                 auto prec = GetAs<int64_t>(m_params.prec);
-                double pow10 = std::pow(10, static_cast<int>(prec));
-                val *= pow10;
-                if (method == "ceil")
-                    val = val < 0 ? std::floor(val) : std::ceil(val);
-                else if (method == "floor")
-                    val = val > 0 ? std::floor(val) : std::ceil(val);
-                else if (method == "common")
-                    val = std::round(val);
-                result = InternalValue(val / pow10);
+                if (method == "common")
+                {
+                    // Python round() is banker's rounding (half-to-even)
+                    // applied to the exact binary value.  Scaling in
+                    // long double avoids the double-rounding that turns
+                    // 2.675*100 into exactly 267.5.
+                    long double pow10 = std::pow(10.0L, static_cast<int>(prec));
+                    long double lval = static_cast<long double>(val) * pow10;
+                    lval = std::nearbyintl(lval);
+                    result = InternalValue(static_cast<double>(lval / pow10));
+                }
+                else
+                {
+                    double pow10 = std::pow(10, static_cast<int>(prec));
+                    val *= pow10;
+                    if (method == "ceil")
+                        val = val < 0 ? std::floor(val) : std::ceil(val);
+                    else if (method == "floor")
+                        val = val > 0 ? std::floor(val) : std::ceil(val);
+                    result = InternalValue(val / pow10);
+                }
                 break;
             }
             default:
@@ -943,6 +1053,15 @@ struct ValueConverterImpl : visitors::BaseVisitor<>
     }
 
     template<typename CharT>
+    static std::basic_string<CharT> TrimStr(const std::basic_string<CharT>& s)
+    {
+        size_t b = 0, e = s.size();
+        while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+        while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+        return s.substr(b, e - b);
+    }
+
+    template<typename CharT>
     InternalValue operator()(const std::basic_string<CharT>& val) const
     {
         InternalValue result;
@@ -951,7 +1070,8 @@ struct ValueConverterImpl : visitors::BaseVisitor<>
             case ValueConverter::ToFloatMode:
             {
                 bool converted = false;
-                double dblVal = ConvertToDouble(val.c_str(), converted);
+                auto trimmed = TrimStr(val);
+                double dblVal = ConvertToDouble(trimmed.c_str(), converted);
 
                 if (!converted)
                     result = m_params.defValule;
@@ -963,7 +1083,8 @@ struct ValueConverterImpl : visitors::BaseVisitor<>
             {
                 int base = static_cast<int>(GetAs<int64_t>(m_params.base));
                 bool converted = false;
-                long long intVal = ConvertToInt(val.c_str(), base, converted);
+                auto trimmed = TrimStr(val);
+                long long intVal = ConvertToInt(trimmed.c_str(), base, converted);
 
                 if (!converted)
                     result = m_params.defValule;
@@ -990,6 +1111,7 @@ struct ValueConverterImpl : visitors::BaseVisitor<>
             {
                 bool converted = false;
                 std::basic_string<CharT> str(val.begin(), val.end());
+                str = TrimStr(str);
                 double dblVal = ConvertToDouble(str.c_str(), converted);
 
                 if (!converted)
@@ -1003,6 +1125,7 @@ struct ValueConverterImpl : visitors::BaseVisitor<>
                 int base = static_cast<int>(GetAs<int64_t>(m_params.base));
                 bool converted = false;
                 std::basic_string<CharT> str(val.begin(), val.end());
+                str = TrimStr(str);
                 long long intVal = ConvertToInt(str.c_str(), base, converted);
 
                 if (!converted)
@@ -1024,6 +1147,9 @@ struct ValueConverterImpl : visitors::BaseVisitor<>
     {
         if (m_params.mode == ValueConverter::ToListMode)
             return InternalValue(val);
+        if (m_params.mode == ValueConverter::ToIntMode ||
+            m_params.mode == ValueConverter::ToFloatMode)
+            return m_params.defValule;
 
         return InternalValue();
     }
@@ -1031,11 +1157,29 @@ struct ValueConverterImpl : visitors::BaseVisitor<>
     InternalValue operator()(const MapAdapter& val) const
     {
         if (m_params.mode != ValueConverter::ToListMode)
+        {
+            if (m_params.mode == ValueConverter::ToIntMode ||
+                m_params.mode == ValueConverter::ToFloatMode)
+                return m_params.defValule;
             return InternalValue();
+        }
 
         auto keys = val.GetKeys();
         auto num_keys = keys.size();
         return ListAdapter::CreateAdapter(num_keys, [values = std::move(keys)](size_t idx) { return InternalValue(values[idx]); });
+    }
+
+    // Python int()/float() raise on unconvertible input; the Jinja
+    // filters translate that into the 'default' argument (0/0.0 when
+    // not supplied).
+    template<typename T>
+    InternalValue operator()(const T&) const
+    {
+        if (m_params.mode == ValueConverter::ToIntMode ||
+            m_params.mode == ValueConverter::ToFloatMode)
+            return m_params.defValule;
+
+        return InternalValue();
     }
 
     template<typename T>
@@ -1057,9 +1201,24 @@ struct ValueConverterImpl : visitors::BaseVisitor<>
 
 InternalValue ValueConverter::Filter(const InternalValue& baseVal, RenderContext& context)
 {
+    if (m_mode == ToStringMode)
+    {
+        // Python str(): strings unchanged, containers/scalars via repr.
+        auto result = Apply<PyStrVisitor>(baseVal);
+        if (baseVal.ShouldExtendLifetime())
+            result.SetParentData(baseVal);
+        return result;
+    }
+
     ConverterParams params;
     params.mode = m_mode;
     params.defValule = GetArgumentValue("default", context);
+    if (IsEmpty(params.defValule))
+    {
+        // Jinja2 defaults: int -> 0, float -> 0.0.
+        params.defValule = m_mode == ToIntMode ? InternalValue(static_cast<int64_t>(0))
+                                               : (m_mode == ToFloatMode ? InternalValue(0.0) : InternalValue());
+    }
     params.base = GetArgumentValue("base", context);
     params.prec = GetArgumentValue("precision", context);
     params.roundMethod = GetArgumentValue("method", context);

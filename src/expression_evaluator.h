@@ -441,7 +441,7 @@ public:
     using TesterPtr = std::shared_ptr<ITester>;
     using TesterFactoryFn = std::function<TesterPtr(CallParamsInfo params)>;
 
-    IsExpression(ExpressionEvaluatorPtr<> value, const std::string& tester, CallParamsInfo params);
+    IsExpression(ExpressionEvaluatorPtr<> value, const std::string& tester, CallParamsInfo params, bool negated = false);
     InternalValue Evaluate(RenderContext& context) override;
 
     bool IsEqual(const IComparable& other) const override
@@ -455,12 +455,15 @@ public:
             return false;
         if (m_tester && val->m_tester && !m_tester->IsEqual(*val->m_tester))
             return false;
+        if (m_negated != val->m_negated)
+            return false;
         return true;
     }
 
 private:
     ExpressionEvaluatorPtr<> m_value;
     TesterPtr m_tester;
+    bool m_negated = false;
 };
 
 class BinaryExpression : public Expression
@@ -477,6 +480,7 @@ public:
         LogicalGe,
         LogicalLe,
         In,
+        NotIn,
         Plus,
         Minus,
         Mul,

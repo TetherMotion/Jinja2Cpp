@@ -105,75 +105,145 @@ ExpressionParser::ParseResult<ExpressionEvaluatorPtr<Expression>> ExpressionPars
     if (!left)
         return left;
 
-    auto tok = lexer.NextToken();
-    BinaryExpression::Operation operation;
-    switch (tok.type)
+    // Comparison operators, 'in'/'not in', and 'is [not] test' may
+    // chain (a < b < c == a < b and b < c); the shared middle operand
+    // expression is evaluated once per adjacent comparison.
+    ExpressionEvaluatorPtr<Expression> result;
+    ExpressionEvaluatorPtr<Expression> leftExpr = *left;
+
+    for (;;)
     {
-    case Token::Equal:
-        operation = BinaryExpression::LogicalEq;
-        break;
-    case Token::NotEqual:
-        operation = BinaryExpression::LogicalNe;
-        break;
-    case '<':
-        operation = BinaryExpression::LogicalLt;
-        break;
-    case '>':
-        operation = BinaryExpression::LogicalGt;
-        break;
-    case Token::GreaterEqual:
-        operation = BinaryExpression::LogicalGe;
-        break;
-    case Token::LessEqual:
-        operation = BinaryExpression::LogicalLe;
-        break;
-    default:
-        switch (lexer.GetAsKeyword(tok))
+        auto tok = lexer.NextToken();
+        BinaryExpression::Operation operation;
+        bool handled = true;
+
+        switch (tok.type)
         {
-        case Keyword::In:
-            operation = BinaryExpression::In;
+        case Token::Equal:
+            operation = BinaryExpression::LogicalEq;
             break;
-        case Keyword::Is:
-        {
-            Token nextTok = lexer.NextToken();
-            if (nextTok != Token::Identifier)
-                return MakeParseError(ErrorCode::ExpectedIdentifier, nextTok);
-    
-            std::string name = AsString(nextTok.value);
-            ParseResult<CallParamsInfo> params;
-
-            if (lexer.EatIfEqual('('))
-                params = ParseCallParams(lexer);
-    
-            if (!params)
-                return params.get_unexpected();
-    
-            return std::make_shared<IsExpression>(*left, std::move(name), std::move(*params));
-        }
+        case Token::NotEqual:
+            operation = BinaryExpression::LogicalNe;
+            break;
+        case '<':
+            operation = BinaryExpression::LogicalLt;
+            break;
+        case '>':
+            operation = BinaryExpression::LogicalGt;
+            break;
+        case Token::GreaterEqual:
+            operation = BinaryExpression::LogicalGe;
+            break;
+        case Token::LessEqual:
+            operation = BinaryExpression::LogicalLe;
+            break;
         default:
-            lexer.ReturnToken();
-            return left;            
+            handled = false;
+            break;
         }
+
+        ExpressionEvaluatorPtr<Expression> comparison;
+        if (handled)
+        {
+            auto right = ParseStringConcat(lexer);
+            if (!right)
+                return right.get_unexpected();
+
+            comparison = std::make_shared<BinaryExpression>(operation, leftExpr, *right);
+            leftExpr = *right;
+        }
+        else
+        {
+            switch (lexer.GetAsKeyword(tok))
+            {
+            case Keyword::In:
+            {
+                auto right = ParseStringConcat(lexer);
+                if (!right)
+                    return right.get_unexpected();
+
+                comparison = std::make_shared<BinaryExpression>(BinaryExpression::In, leftExpr, *right);
+                leftExpr = *right;
+                break;
+            }
+            case Keyword::LogicalNot:
+            {
+                Token tok2 = lexer.NextToken();
+                if (lexer.GetAsKeyword(tok2) != Keyword::In)
+                {
+                    lexer.ReturnToken();
+                    lexer.ReturnToken();
+                    if (result)
+                        return result;
+                    return left;
+                }
+
+                auto right = ParseStringConcat(lexer);
+                if (!right)
+                    return right.get_unexpected();
+
+                comparison = std::make_shared<BinaryExpression>(BinaryExpression::NotIn, leftExpr, *right);
+                leftExpr = *right;
+                break;
+            }
+            case Keyword::Is:
+            {
+                Token nextTok = lexer.NextToken();
+                bool negated = false;
+                if (lexer.GetAsKeyword(nextTok) == Keyword::LogicalNot)
+                {
+                    negated = true;
+                    nextTok = lexer.NextToken();
+                }
+
+                std::string name;
+                if (nextTok.type == Token::Identifier)
+                    name = AsString(nextTok.value);
+                else if (nextTok.type == Token::None)
+                    name = "none";
+                else
+                    return MakeParseError(ErrorCode::ExpectedIdentifier, nextTok);
+
+                ParseResult<CallParamsInfo> params;
+                if (lexer.EatIfEqual('('))
+                    params = ParseCallParams(lexer);
+
+                if (!params)
+                    return params.get_unexpected();
+
+                comparison = std::make_shared<IsExpression>(leftExpr, std::move(name), std::move(*params), negated);
+                break;
+            }
+            default:
+                lexer.ReturnToken();
+                if (result)
+                    return result;
+                return left;
+            }
+        }
+
+        if (!result)
+            result = comparison;
+        else
+            result = std::make_shared<BinaryExpression>(BinaryExpression::LogicalAnd, result, comparison);
     }
-
-    auto right = ParseStringConcat(lexer);
-    if (!right)
-        return right;
-
-    return std::make_shared<BinaryExpression>(operation, *left, *right);
 }
 
 ExpressionParser::ParseResult<ExpressionEvaluatorPtr<Expression>> ExpressionParser::ParseStringConcat(LexScanner& lexer)
 {
+    // '~' binds tighter than comparisons but looser than math
+    // operators; it is left-associative.
     auto left = ParseMathPow(lexer);
+    if (!left)
+        return left;
 
-    if (left && lexer.EatIfEqual('~'))
+    while (lexer.EatIfEqual('~'))
     {
-        auto right = ParseLogicalAnd(lexer);
+        auto right = ParseMathPow(lexer);
         if (!right)
-            return right;
+            return right.get_unexpected();
 
-        return std::make_shared<BinaryExpression>(BinaryExpression::StringConcat, *left, *right);
+        left = std::make_shared<BinaryExpression>(BinaryExpression::StringConcat, *left, *right);
     }
     return left;
 }
@@ -305,11 +375,17 @@ ExpressionParser::ParseResult<ExpressionEvaluatorPtr<Expression>> ExpressionPars
     case Token::IntegerNum:
     case Token::FloatNum:
     case Token::String:
-        return std::make_shared<ConstantExpression>(tok.value);
+        valueRef = std::make_shared<ConstantExpression>(tok.value);
+        break;
     case Token::True:
-        return std::make_shared<ConstantExpression>(InternalValue(true));
+        valueRef = std::make_shared<ConstantExpression>(InternalValue(true));
+        break;
     case Token::False:
-        return std::make_shared<ConstantExpression>(InternalValue(false));
+        valueRef = std::make_shared<ConstantExpression>(InternalValue(false));
+        break;
+    case Token::None:
+        valueRef = std::make_shared<ConstantExpression>(InternalValue(NoneValue{}));
+        break;
     case '(':
         valueRef = ParseBracedExpressionOrTuple(lexer);
         break;
@@ -376,10 +452,15 @@ ExpressionParser::ParseResult<ExpressionEvaluatorPtr<Expression>> ExpressionPars
     do
     {
         Token key = lexer.NextToken();
-        if (key != Token::String)
+        std::string keyName;
+        if (key.type == Token::String || key.type == Token::Identifier)
+            keyName = AsString(key.value);
+        else
             return MakeParseError(ErrorCode::ExpectedStringLiteral, key);
 
-        if (!lexer.EatIfEqual('='))
+        // Python dict syntax uses ':'; '=' is kept for backwards
+        // compatibility with the original jinja2cpp grammar.
+        if (!lexer.EatIfEqual(':') && !lexer.EatIfEqual('='))
         {
             auto tok = lexer.PeekNextToken();
             auto tok1 = tok;
@@ -392,7 +473,7 @@ ExpressionParser::ParseResult<ExpressionEvaluatorPtr<Expression>> ExpressionPars
         if (!expr)
             return ReplaceErrorIfPossible(expr, pivotTok, ErrorCode::ExpectedExpression);
 
-        items[AsString(key.value)] = *expr;
+        items[keyName] = *expr;
 
     } while (lexer.EatIfEqual(','));
 

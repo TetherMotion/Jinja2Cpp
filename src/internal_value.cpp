@@ -5,6 +5,13 @@
 #include "helpers.h"
 #include "value_visitors.h"
 
+#include <algorithm>
+#include <cctype>
+#include <stdexcept>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
 namespace jinja2
 {
 
@@ -186,6 +193,464 @@ void AppendSlicedRange(InternalValueList& out, std::vector<T>&& items, int64_t s
 
 } // namespace
 
+namespace
+{
+
+/// Python str-method implementations for `recv.method(args)` lookups.
+/// The bound receiver string is captured by value so the callable stays
+/// valid after the subscript expression finishes.
+InternalValue InvokePyStringMethod(const std::string& method, const std::string& str,
+                                   const CallParams& params, RenderContext& context)
+{
+    auto hasArg = [&](size_t i) { return i < params.posParams.size(); };
+    auto strArg = [&](size_t i) -> std::string {
+        return hasArg(i) ? AsString(params.posParams[i]) : std::string();
+    };
+    auto intArg = [&](size_t i, int64_t def = 0) -> int64_t {
+        return hasArg(i) ? ConvertToInt(params.posParams[i], def) : def;
+    };
+    auto strResult = [](std::string s) { return InternalValue(TargetString(std::move(s))); };
+    auto boolResult = [](bool v) { return InternalValue(v); };
+    auto intResult = [](int64_t v) { return InternalValue(v); };
+    auto listResult = [](InternalValueList items) {
+        return InternalValue(ListAdapter::CreateAdapter(std::move(items)));
+    };
+
+    if (method == "upper" || method == "lower" || method == "capitalize" || method == "title")
+    {
+        std::string r = str;
+        if (method == "upper")
+        {
+            for (auto& c : r) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        }
+        else if (method == "lower")
+        {
+            for (auto& c : r) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        else if (method == "capitalize")
+        {
+            bool first = true;
+            for (auto& c : r)
+            {
+                if (first && std::isalpha(static_cast<unsigned char>(c)))
+                {
+                    c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                    first = false;
+                }
+                else
+                {
+                    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                }
+            }
+        }
+        else // title
+        {
+            bool boundary = true;
+            for (auto& c : r)
+            {
+                if (std::isalpha(static_cast<unsigned char>(c)))
+                {
+                    c = static_cast<char>(boundary ? std::toupper(static_cast<unsigned char>(c))
+                                                   : std::tolower(static_cast<unsigned char>(c)));
+                    boundary = false;
+                }
+                else
+                {
+                    boundary = true;
+                }
+            }
+        }
+        return strResult(std::move(r));
+    }
+
+    if (method == "strip" || method == "lstrip" || method == "rstrip")
+    {
+        const std::string chars = hasArg(0) ? strArg(0) : std::string();
+        auto isWs = [](char c) {
+            return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+        };
+        auto inSet = [&](char c) {
+            return chars.empty() ? isWs(c) : chars.find(c) != std::string::npos;
+        };
+        size_t b = 0, e = str.size();
+        if (method != "rstrip")
+            while (b < e && inSet(str[b])) ++b;
+        if (method != "lstrip")
+            while (e > b && inSet(str[e - 1])) --e;
+        return strResult(str.substr(b, e - b));
+    }
+
+    if (method == "split" || method == "rsplit")
+    {
+        const bool hasSep = hasArg(0) && !IsEmpty(params.posParams[0]);
+        const std::string sep = hasSep ? strArg(0) : std::string();
+        const int64_t maxsplit = intArg(1, -1);
+        InternalValueList items;
+        auto isWs = [](char c) {
+            return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+        };
+
+        if (method == "rsplit" && hasSep && !sep.empty() && maxsplit > 0)
+        {
+            // Split from the right at most maxsplit times.
+            std::vector<std::pair<size_t, size_t>> parts; // (start,end) of right-side pieces
+            size_t pos = str.size();
+            int64_t splits = 0;
+            while (splits < maxsplit)
+            {
+                if (pos < sep.size()) break;
+                size_t found = str.rfind(sep, pos - sep.size());
+                if (found == std::string::npos) break;
+                parts.emplace_back(found + sep.size(), pos);
+                pos = found;
+                ++splits;
+            }
+            // left remainder is str[0,pos)
+            std::vector<std::string> rev;
+            rev.push_back(str.substr(0, pos));
+            for (auto it = parts.rbegin(); it != parts.rend(); ++it)
+                rev.push_back(str.substr(it->first, it->second - it->first));
+            for (auto& p : rev)
+                items.push_back(InternalValue(TargetString(std::move(p))));
+            return listResult(std::move(items));
+        }
+
+        if (!hasSep)
+        {
+            // Whitespace split: runs collapse, ends are trimmed, and the
+            // remainder after maxsplit keeps its original spacing.
+            size_t pos = 0;
+            int64_t splits = 0;
+            while (pos < str.size())
+            {
+                while (pos < str.size() && isWs(str[pos])) ++pos;
+                if (pos >= str.size()) break;
+                const size_t tokStart = pos;
+                while (pos < str.size() && !isWs(str[pos])) ++pos;
+                if (maxsplit >= 0 && splits == maxsplit)
+                {
+                    items.push_back(InternalValue(TargetString(str.substr(tokStart))));
+                    return listResult(std::move(items));
+                }
+                items.push_back(InternalValue(TargetString(str.substr(tokStart, pos - tokStart))));
+                ++splits;
+            }
+        }
+        else if (!sep.empty())
+        {
+            size_t pos = 0;
+            int64_t splits = 0;
+            while (pos <= str.size())
+            {
+                size_t found = str.find(sep, pos);
+                if (found == std::string::npos || (maxsplit >= 0 && splits >= maxsplit))
+                {
+                    items.push_back(InternalValue(TargetString(str.substr(pos))));
+                    break;
+                }
+                items.push_back(InternalValue(TargetString(str.substr(pos, found - pos))));
+                pos = found + sep.size();
+                ++splits;
+            }
+        }
+        else
+        {
+            // Python raises ValueError for an empty separator.
+            throw std::runtime_error("empty separator");
+        }
+        return listResult(std::move(items));
+    }
+
+    if (method == "replace")
+    {
+        const std::string from = strArg(0);
+        const std::string to = strArg(1);
+        if (from.empty())
+            return strResult(str);
+        const int64_t count = intArg(2, -1);
+        std::string r;
+        r.reserve(str.size());
+        size_t pos = 0;
+        int64_t n = 0;
+        for (;;)
+        {
+            size_t found = str.find(from, pos);
+            if (found == std::string::npos || (count >= 0 && n >= count))
+            {
+                r.append(str, pos, std::string::npos);
+                break;
+            }
+            r.append(str, pos, found - pos);
+            r += to;
+            pos = found + from.size();
+            ++n;
+        }
+        return strResult(std::move(r));
+    }
+
+    if (method == "join")
+    {
+        if (!hasArg(0))
+            return strResult(str);
+        bool isConverted = false;
+        ListAdapter items = ConvertToList(params.posParams[0], isConverted);
+        if (!isConverted)
+            return InternalValue();
+        std::string r;
+        bool first = true;
+        for (const auto& item : items)
+        {
+            if (!first) r += str;
+            first = false;
+            auto ts = context.GetRendererCallback()->GetAsTargetString(item);
+            if (auto* s = GetIf<std::string>(&ts))
+                r += *s;
+            else if (auto* w = GetIf<std::wstring>(&ts))
+                r += ConvertString<std::string>(*w);
+        }
+        return strResult(std::move(r));
+    }
+
+    if (method == "count")
+    {
+        const std::string sub = strArg(0);
+        if (sub.empty())
+            return intResult(static_cast<int64_t>(str.size()) + 1);
+        int64_t n = 0;
+        size_t pos = 0;
+        while ((pos = str.find(sub, pos)) != std::string::npos)
+        {
+            ++n;
+            pos += sub.size();
+        }
+        return intResult(n);
+    }
+
+    if (method == "find" || method == "index")
+    {
+        const std::string sub = strArg(0);
+        const size_t start = static_cast<size_t>(std::max<int64_t>(0, intArg(1)));
+        size_t found = str.find(sub, start);
+        if (found == std::string::npos)
+            return method == "find" ? intResult(-1) : InternalValue();
+        return intResult(static_cast<int64_t>(found));
+    }
+
+    if (method == "startswith" || method == "endswith")
+    {
+        const std::string sub = strArg(0);
+        const bool ok = method == "startswith"
+            ? str.compare(0, sub.size(), sub) == 0
+            : (str.size() >= sub.size() && str.compare(str.size() - sub.size(), sub.size(), sub) == 0);
+        return boolResult(ok);
+    }
+
+    if (method == "zfill")
+    {
+        const int64_t width = intArg(0);
+        std::string r = str;
+        bool neg = !r.empty() && r.front() == '-';
+        size_t digits = r.size() - (neg ? 1 : 0);
+        if (static_cast<int64_t>(digits) < width)
+        {
+            std::string pad(static_cast<size_t>(width) - digits, '0');
+            r = neg ? "-" + pad + r.substr(1) : pad + r;
+        }
+        return strResult(std::move(r));
+    }
+
+    if (method == "center" || method == "ljust" || method == "rjust")
+    {
+        const int64_t width = intArg(0);
+        const std::string fill = hasArg(1) && !strArg(1).empty() ? strArg(1).substr(0, 1) : " ";
+        if (static_cast<int64_t>(str.size()) >= width)
+            return strResult(str);
+        const size_t pad = static_cast<size_t>(width) - str.size();
+        if (method == "ljust")
+            return strResult(str + std::string(pad, fill[0]));
+        if (method == "rjust")
+            return strResult(std::string(pad, fill[0]) + str);
+        const size_t lp = pad / 2;
+        const size_t rp = pad - lp;
+        return strResult(std::string(lp, fill[0]) + str + std::string(rp, fill[0]));
+    }
+
+    if (method == "partition" || method == "rpartition")
+    {
+        const std::string sep = strArg(0);
+        size_t found = method == "partition" ? str.find(sep) : str.rfind(sep);
+        InternalValueList items;
+        if (found == std::string::npos || sep.empty())
+        {
+            items.push_back(InternalValue(TargetString(str)));
+            items.push_back(InternalValue(TargetString(std::string())));
+            items.push_back(InternalValue(TargetString(std::string())));
+        }
+        else
+        {
+            items.push_back(InternalValue(TargetString(str.substr(0, found))));
+            items.push_back(InternalValue(TargetString(sep)));
+            items.push_back(InternalValue(TargetString(str.substr(found + sep.size()))));
+        }
+        return listResult(std::move(items));
+    }
+
+    if (method == "removeprefix" || method == "removesuffix")
+    {
+        const std::string sub = strArg(0);
+        if (method == "removeprefix" && str.compare(0, sub.size(), sub) == 0)
+            return strResult(str.substr(sub.size()));
+        if (method == "removesuffix" && str.size() >= sub.size() &&
+            str.compare(str.size() - sub.size(), sub.size(), sub) == 0)
+            return strResult(str.substr(0, str.size() - sub.size()));
+        return strResult(str);
+    }
+
+    if (method == "isalpha" || method == "isdigit" || method == "isalnum" ||
+        method == "isspace" || method == "isnumeric" || method == "isupper" ||
+        method == "islower" || method == "istitle")
+    {
+        bool result = !str.empty();
+        if (method == "isdigit" || method == "isnumeric")
+        {
+            for (char c : str)
+                if (!std::isdigit(static_cast<unsigned char>(c))) { result = false; break; }
+        }
+        else if (method == "isalpha")
+        {
+            for (char c : str)
+                if (!std::isalpha(static_cast<unsigned char>(c))) { result = false; break; }
+        }
+        else if (method == "isalnum")
+        {
+            for (char c : str)
+                if (!std::isalnum(static_cast<unsigned char>(c))) { result = false; break; }
+        }
+        else if (method == "isspace")
+        {
+            for (char c : str)
+                if (!std::isspace(static_cast<unsigned char>(c))) { result = false; break; }
+        }
+        else if (method == "isupper")
+        {
+            bool hasCased = false;
+            for (char c : str)
+            {
+                if (std::isalpha(static_cast<unsigned char>(c)))
+                {
+                    hasCased = true;
+                    if (!std::isupper(static_cast<unsigned char>(c))) { result = false; break; }
+                }
+            }
+            result = result && hasCased;
+        }
+        else if (method == "islower")
+        {
+            bool hasCased = false;
+            for (char c : str)
+            {
+                if (std::isalpha(static_cast<unsigned char>(c)))
+                {
+                    hasCased = true;
+                    if (!std::islower(static_cast<unsigned char>(c))) { result = false; break; }
+                }
+            }
+            result = result && hasCased;
+        }
+        else // istitle
+        {
+            bool boundary = true;
+            bool seenAlpha = false;
+            for (char c : str)
+            {
+                if (std::isalpha(static_cast<unsigned char>(c)))
+                {
+                    seenAlpha = true;
+                    const bool up = std::isupper(static_cast<unsigned char>(c)) != 0;
+                    if (up != boundary) { result = false; break; }
+                    boundary = false;
+                }
+                else
+                {
+                    boundary = true;
+                }
+            }
+            result = result && seenAlpha;
+        }
+        return boolResult(result);
+    }
+
+    return InternalValue();
+}
+
+bool IsPyStringMethod(const std::string& method)
+{
+    static const std::unordered_set<std::string> kMethods = {
+        "upper", "lower", "capitalize", "title",
+        "strip", "lstrip", "rstrip",
+        "split", "rsplit", "replace", "join",
+        "count", "find", "index", "startswith", "endswith",
+        "zfill", "center", "ljust", "rjust",
+        "partition", "rpartition", "removeprefix", "removesuffix",
+        "isalpha", "isdigit", "isalnum", "isspace", "isnumeric",
+        "isupper", "islower", "istitle"
+    };
+    return kMethods.count(method) != 0;
+}
+
+/// dict-method implementations for `recv.method(args)` lookups.
+nonstd::optional<InternalValue> MakeMapMethodCallable(const std::string& method, const MapAdapter& map)
+{
+    if (method == "get")
+    {
+        return InternalValue(Callable(Callable::GlobalFunc,
+            [map](const CallParams& params, RenderContext&) -> InternalValue {
+                const std::string key = params.posParams.empty() ? std::string() : AsString(params.posParams[0]);
+                if (map.HasValue(key))
+                    return map.GetValueByName(key);
+                if (params.posParams.size() > 1)
+                    return params.posParams[1];
+                return InternalValue(NoneValue{});
+            }));
+    }
+    if (method == "keys")
+    {
+        auto keys = map.GetKeys();
+        return InternalValue(Callable(Callable::GlobalFunc,
+            [keys = std::move(keys)](const CallParams&, RenderContext&) -> InternalValue {
+                return InternalValue(ListAdapter::CreateAdapter(
+                    keys.size(), [keys](size_t idx) { return InternalValue(TargetString(keys[idx])); }));
+            }));
+    }
+    if (method == "values")
+    {
+        auto keys = map.GetKeys();
+        return InternalValue(Callable(Callable::GlobalFunc,
+            [map, keys = std::move(keys)](const CallParams&, RenderContext&) -> InternalValue {
+                InternalValueList items;
+                items.reserve(keys.size());
+                for (const auto& k : keys)
+                    items.push_back(map.GetValueByName(k));
+                return InternalValue(ListAdapter::CreateAdapter(std::move(items)));
+            }));
+    }
+    if (method == "items")
+    {
+        auto keys = map.GetKeys();
+        return InternalValue(Callable(Callable::GlobalFunc,
+            [map, keys = std::move(keys)](const CallParams&, RenderContext&) -> InternalValue {
+                InternalValueList items;
+                items.reserve(keys.size());
+                for (const auto& k : keys)
+                    items.push_back(InternalValue(KeyValuePair{ k, map.GetValueByName(k) }));
+                return InternalValue(ListAdapter::CreateAdapter(std::move(items)));
+            }));
+    }
+    return nonstd::optional<InternalValue>();
+}
+
+} // namespace
+
 struct SubscriptionVisitor : public visitors::BaseVisitor<>
 {
     using BaseVisitor<>::operator();
@@ -194,6 +659,8 @@ struct SubscriptionVisitor : public visitors::BaseVisitor<>
     InternalValue operator()(const MapAdapter& values, const std::basic_string<CharT>& fieldName) const
     {
         auto field = ConvertString<std::string>(fieldName);
+        if (auto method = MakeMapMethodCallable(field, values))
+            return std::move(*method);
         if (!values.HasValue(field))
             return InternalValue();
 
@@ -204,21 +671,66 @@ struct SubscriptionVisitor : public visitors::BaseVisitor<>
     InternalValue operator()(const MapAdapter& values, const nonstd::basic_string_view<CharT>& fieldName) const
     {
         auto field = ConvertString<std::string>(fieldName);
+        if (auto method = MakeMapMethodCallable(field, values))
+            return std::move(*method);
         if (!values.HasValue(field))
             return InternalValue();
 
         return values.GetValueByName(field);
     }
 
+    // Python str methods ('abc'.upper(), 'a,b'.split(','), ...) resolve
+    // through attribute lookup; unknown attributes stay undefined.
     template<typename CharT>
-    InternalValue operator()(std::basic_string<CharT> value, const std::basic_string<CharT>& /*fieldName*/) const
+    InternalValue operator()(std::basic_string<CharT> value, const std::basic_string<CharT>& fieldName) const
     {
+        auto field = ConvertString<std::string>(fieldName);
+        if (IsPyStringMethod(field))
+        {
+            return InternalValue(Callable(Callable::GlobalFunc,
+                [method = std::move(field), str = ConvertString<std::string>(value)](
+                    const CallParams& params, RenderContext& context) -> InternalValue {
+                    return InvokePyStringMethod(method, str, params, context);
+                }));
+        }
         return TargetString(std::move(value));
+    }
+
+    template<typename CharT>
+    InternalValue operator()(const nonstd::basic_string_view<CharT>& str, const std::basic_string<CharT>& fieldName) const
+    {
+        auto field = ConvertString<std::string>(fieldName);
+        if (IsPyStringMethod(field))
+        {
+            return InternalValue(Callable(Callable::GlobalFunc,
+                [method = std::move(field), str = ConvertString<std::string>(
+                    std::basic_string<CharT>(str.begin(), str.end()))](
+                    const CallParams& params, RenderContext& context) -> InternalValue {
+                    return InvokePyStringMethod(method, str, params, context);
+                }));
+        }
+        return InternalValue();
+    }
+
+    template<typename CharT>
+    InternalValue operator()(const std::basic_string<CharT>& str, const nonstd::basic_string_view<CharT>& fieldName) const
+    {
+        return (*this)(str, std::basic_string<CharT>(fieldName.begin(), fieldName.end()));
+    }
+
+    template<typename CharT>
+    InternalValue operator()(const nonstd::basic_string_view<CharT>& str, const nonstd::basic_string_view<CharT>& fieldName) const
+    {
+        return (*this)(str, std::basic_string<CharT>(fieldName.begin(), fieldName.end()));
     }
 
     InternalValue operator()(const ListAdapter& values, int64_t index) const
     {
-        if (index < 0 || static_cast<size_t>(index) >= values.GetSize())
+        // Python negative indexing wraps around the end.
+        const int64_t size = static_cast<int64_t>(values.GetSize().value_or(0));
+        if (index < 0)
+            index += size;
+        if (index < 0 || index >= size)
             return InternalValue();
 
         return values.GetValueByIndex(index);
@@ -229,6 +741,10 @@ struct SubscriptionVisitor : public visitors::BaseVisitor<>
     template<typename CharT>
     InternalValue operator()(const std::basic_string<CharT>& str, int64_t index) const
     {
+        // Python negative indexing wraps around the end.
+        const int64_t size = static_cast<int64_t>(str.size());
+        if (index < 0)
+            index += size;
         if (index < 0 || static_cast<size_t>(index) >= str.size())
             return InternalValue();
 
@@ -240,6 +756,9 @@ struct SubscriptionVisitor : public visitors::BaseVisitor<>
     InternalValue operator()(const nonstd::basic_string_view<CharT>& str, int64_t index) const
     {
         // std::cout << "operator() (const std::basic_string<CharT>& str, int64_t index)" << ": index = " << index << std::endl;
+        const int64_t size = static_cast<int64_t>(str.size());
+        if (index < 0)
+            index += size;
         if (index < 0 || static_cast<size_t>(index) >= str.size())
             return InternalValue();
 

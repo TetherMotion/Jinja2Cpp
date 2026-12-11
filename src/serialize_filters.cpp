@@ -8,10 +8,17 @@
 #include <fmt/args.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <numeric>
 #include <random>
 #include <sstream>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 #ifdef JINJA2CPP_WITH_JSON_BINDINGS_BOOST
 #include "binding/boost_json_serializer.h"
@@ -183,96 +190,303 @@ InternalValue Serialize::Filter(const InternalValue& value, RenderContext& conte
 namespace
 {
 
-using FormatContext = fmt::format_context;
-using FormatArgument = fmt::basic_format_arg<FormatContext>;
-using FormatDynamicArgsStore = fmt::dynamic_format_arg_store<FormatContext>;
-
-struct FormatArgumentConverter : visitors::BaseVisitor<FormatArgument>
+// Python str() for printf '%s' arguments: strings pass through raw,
+// bool -> 'True'/'False', None -> 'None', containers via repr().
+struct PyFormatStrVisitor : visitors::BaseVisitor<std::string>
 {
-    using result_t = FormatArgument;
-
     using BaseVisitor::operator();
 
-    FormatArgumentConverter(const RenderContext* context, FormatDynamicArgsStore& store)
-        : m_context(context)
-        , m_store(store)
+    template<typename CharT>
+    std::string operator()(const std::basic_string<CharT>& str) const
     {
+        return ConvertString<std::string>(std::basic_string<CharT>(str));
     }
 
-    FormatArgumentConverter(const RenderContext* context, FormatDynamicArgsStore& store, const std::string& name)
-        : m_context(context)
-        , m_store(store)
-        , m_name(name)
-        , m_named(true)
+    template<typename CharT>
+    std::string operator()(const nonstd::basic_string_view<CharT>& str) const
     {
+        return ConvertString<std::string>(std::basic_string<CharT>(str.begin(), str.end()));
     }
 
-    result_t operator()(const ListAdapter& list) const { return make_result(Apply<PrettyPrinter>(list, m_context)); }
+    std::string operator()(bool val) const { return val ? "True"s : "False"s; }
 
-    result_t operator()(const MapAdapter& map) const { return make_result(Apply<PrettyPrinter>(map, m_context)); }
+    std::string operator()(int64_t val) const { return std::to_string(val); }
 
-    result_t operator()(const std::string& str) const { return make_result(str); }
+    std::string operator()(double val) const { return visitors::PythonFloatRepr(val); }
 
-    result_t operator()(const nonstd::string_view& str) const { return make_result(std::string(str.data(), str.size())); }
+    std::string operator()(const NoneValue&) const { return "None"s; }
 
-    result_t operator()(const std::wstring& str) const { return make_result(ConvertString<std::string>(str)); }
-
-    result_t operator()(const nonstd::wstring_view& str) const { return make_result(ConvertString<std::string>(str)); }
-
-    result_t operator()(double val) const { return make_result(val); }
-
-    result_t operator()(int64_t val) const { return make_result(val); }
-
-    result_t operator()(bool val) const { return make_result(val ? "true"s : "false"s); }
-
-    result_t operator()(EmptyValue) const { return make_result("none"s); }
-
-    result_t operator()(const Callable&) const { return make_result("<callable>"s); }
+    std::string operator()(const EmptyValue&) const { return ""s; }
 
     template<typename T>
-    result_t make_result(const T& t) const
+    std::string operator()(const T& val) const
     {
-        if (!m_named)
-        {
-            m_store.push_back(t);
-        }
-        else
-        {
-            m_store.push_back(fmt::arg(m_name.c_str(), t));
-        }
-        // The visitor result is never consumed — the value is passed to
-        // vformat exclusively via the dynamic args store (side effect of
-        // push_back above).  fmt 11 removed detail::make_arg; a
-        // default-constructed (empty) arg satisfies the result type on
-        // every fmt version.
-        return FormatArgument();
+        std::string out;
+        visitors::PyReprVisitor pv(&out);
+        pv(val);
+        return out;
+    }
+};
+
+// Python int() truncation semantics for printf '%d' & friends.
+struct PyFormatIntVisitor : visitors::BaseVisitor<long long>
+{
+    using BaseVisitor::operator();
+
+    long long operator()(bool val) const { return val ? 1 : 0; }
+    long long operator()(int64_t val) const { return static_cast<long long>(val); }
+    long long operator()(double val) const { return static_cast<long long>(val); }
+
+    template<typename CharT>
+    long long operator()(const std::basic_string<CharT>& str) const
+    {
+        auto s = ConvertString<std::string>(std::basic_string<CharT>(str));
+        return PyParseInt(s);
     }
 
-    const RenderContext* m_context;
-    FormatDynamicArgsStore& m_store;
-    const std::string m_name;
-    bool m_named = false;
+    template<typename CharT>
+    long long operator()(const nonstd::basic_string_view<CharT>& str) const
+    {
+        auto s = ConvertString<std::string>(std::basic_string<CharT>(str.begin(), str.end()));
+        return PyParseInt(s);
+    }
+
+    template<typename T>
+    long long operator()(const T&) const { return 0; }
+
+    static long long PyParseInt(const std::string& s)
+    {
+        size_t b = 0, e = s.size();
+        while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+        while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+        if (b == e)
+            return 0;
+        // Python int() accepts an optional sign and 0x/0o/0b prefixes.
+        int base = 10;
+        size_t p = b;
+        bool neg = false;
+        if (s[p] == '+' || s[p] == '-') { neg = s[p] == '-'; ++p; }
+        if (p + 1 < e && s[p] == '0' && (s[p + 1] == 'x' || s[p + 1] == 'X')) { base = 16; p += 2; }
+        else if (p + 1 < e && s[p] == '0' && (s[p + 1] == 'o' || s[p + 1] == 'O')) { base = 8; p += 2; }
+        else if (p + 1 < e && s[p] == '0' && (s[p + 1] == 'b' || s[p + 1] == 'B')) { base = 2; p += 2; }
+        char* end = nullptr;
+        errno = 0;
+        long long v = std::strtoll(s.c_str() + p, &end, base);
+        if (end == s.c_str() + p)
+            return 0;
+        return neg ? -v : v;
+    }
 };
+
+// Python float() semantics for printf '%f' & friends.
+struct PyFormatDoubleVisitor : visitors::BaseVisitor<double>
+{
+    using BaseVisitor::operator();
+
+    double operator()(bool val) const { return val ? 1.0 : 0.0; }
+    double operator()(int64_t val) const { return static_cast<double>(val); }
+    double operator()(double val) const { return val; }
+
+    template<typename CharT>
+    double operator()(const std::basic_string<CharT>& str) const
+    {
+        auto s = ConvertString<std::string>(std::basic_string<CharT>(str));
+        return PyParseDouble(s);
+    }
+
+    template<typename CharT>
+    double operator()(const nonstd::basic_string_view<CharT>& str) const
+    {
+        auto s = ConvertString<std::string>(std::basic_string<CharT>(str.begin(), str.end()));
+        return PyParseDouble(s);
+    }
+
+    template<typename T>
+    double operator()(const T&) const { return 0.0; }
+
+    static double PyParseDouble(const std::string& s)
+    {
+        size_t b = 0, e = s.size();
+        while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+        while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+        if (b == e)
+            return 0.0;
+        char* end = nullptr;
+        double v = std::strtod(s.c_str() + b, &end);
+        return end == s.c_str() + b ? 0.0 : v;
+    }
+};
+
+struct PyFormatCharVisitor : visitors::BaseVisitor<int>
+{
+    using BaseVisitor::operator();
+
+    int operator()(bool val) const { return val ? 1 : 0; }
+    int operator()(int64_t val) const { return static_cast<int>(val & 0xff); }
+    int operator()(double val) const { return static_cast<int>(static_cast<long long>(val) & 0xff); }
+
+    template<typename CharT>
+    int operator()(const std::basic_string<CharT>& str) const
+    {
+        return str.empty() ? 0 : static_cast<unsigned char>(str.front());
+    }
+
+    template<typename CharT>
+    int operator()(const nonstd::basic_string_view<CharT>& str) const
+    {
+        return str.empty() ? 0 : static_cast<unsigned char>(str.front());
+    }
+
+    template<typename T>
+    int operator()(const T&) const { return 0; }
+};
+
+template<typename... Args>
+std::string PyFormatOne(const std::string& spec, Args... args)
+{
+    int need = std::snprintf(nullptr, 0, spec.c_str(), args...);
+    if (need <= 0)
+        return {};
+    std::string out(static_cast<size_t>(need), '\0');
+    std::snprintf(out.data(), out.size() + 1, spec.c_str(), args...);
+    return out;
+}
 
 } // namespace
 
 InternalValue StringFormat::Filter(const InternalValue& baseVal, RenderContext& context)
 {
-    // Format library internally likes using non-owning views to complex arguments.
-    // In order to ensure proper lifetime of values and named args,
-    // helper buffer is created and passed to visitors.
-    FormatDynamicArgsStore store;
-    for (auto& arg : m_params.posParams)
+    // Jinja2's format filter is printf-style ('%s', '%d', '%(name)s',
+    // '%%'), not str.format-style.
+    const std::string fmt = AsString(baseVal);
+    if (fmt.find('%') == std::string::npos)
+        return InternalValue(fmt);
+
+    std::vector<InternalValue> posArgs;
+    posArgs.reserve(m_params.posParams.size());
+    for (auto& p : m_params.posParams)
+        posArgs.push_back(p->Evaluate(context));
+
+    std::unordered_map<std::string, InternalValue> kwArgs;
+    for (auto& kv : m_params.kwParams)
+        kwArgs[kv.first] = kv.second->Evaluate(context);
+
+    std::string result;
+    result.reserve(fmt.size() + 16);
+    size_t argi = 0;
+    const size_t n = fmt.size();
+
+    for (size_t i = 0; i < n; ++i)
     {
-        Apply<FormatArgumentConverter>(arg->Evaluate(context), &context, store);
+        if (fmt[i] != '%')
+        {
+            result.push_back(fmt[i]);
+            continue;
+        }
+        if (i + 1 < n && fmt[i + 1] == '%')
+        {
+            result.push_back('%');
+            ++i;
+            continue;
+        }
+
+        size_t j = i + 1;
+        std::string name;
+        bool named = false;
+        if (j < n && fmt[j] == '(')
+        {
+            auto close = fmt.find(')', j + 1);
+            if (close == std::string::npos)
+            {
+                result.append(fmt, i, n - i);
+                break;
+            }
+            name = fmt.substr(j + 1, close - j - 1);
+            j = close + 1;
+            named = true;
+        }
+
+        const size_t coreBegin = j;
+        while (j < n && std::strchr("-+ #0", fmt[j]) != nullptr) ++j;
+        while (j < n && std::isdigit(static_cast<unsigned char>(fmt[j]))) ++j;
+        if (j < n && fmt[j] == '*')
+        {
+            // '*' width consumes an int arg in C printf; unsupported —
+            // emit literally.
+            result.push_back('%');
+            continue;
+        }
+        if (j < n && fmt[j] == '.')
+        {
+            ++j;
+            while (j < n && std::isdigit(static_cast<unsigned char>(fmt[j]))) ++j;
+        }
+        const size_t coreEnd = j;
+        while (j < n && std::strchr("hljztL", fmt[j]) != nullptr) ++j;
+        if (j >= n)
+        {
+            result.append(fmt, i, n - i);
+            break;
+        }
+        const char conv = fmt[j];
+        if (std::strchr("diouxXeEfFgGaAcsp", conv) == nullptr)
+        {
+            result.push_back('%');
+            continue;
+        }
+
+        InternalValue arg;
+        if (named)
+        {
+            auto it = kwArgs.find(name);
+            if (it != kwArgs.end())
+                arg = it->second;
+        }
+        else if (argi < posArgs.size())
+        {
+            arg = posArgs[argi++];
+        }
+
+        const std::string core = fmt.substr(coreBegin, coreEnd - coreBegin);
+        switch (conv)
+        {
+        case 's':
+        {
+            auto s = Apply<PyFormatStrVisitor>(arg);
+            result += PyFormatOne("%" + core + "s", s.c_str());
+            break;
+        }
+        case 'd': case 'i': case 'o': case 'u': case 'x': case 'X':
+        {
+            auto v = Apply<PyFormatIntVisitor>(arg);
+            result += PyFormatOne("%" + core + "ll" + std::string(1, conv), v);
+            break;
+        }
+        case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': case 'a': case 'A':
+        {
+            auto v = Apply<PyFormatDoubleVisitor>(arg);
+            result += PyFormatOne("%" + core + std::string(1, conv), v);
+            break;
+        }
+        case 'c':
+        {
+            auto v = Apply<PyFormatCharVisitor>(arg);
+            result += PyFormatOne("%" + core + "c", v);
+            break;
+        }
+        case 'p':
+        {
+            auto s = Apply<PyFormatStrVisitor>(arg);
+            result += PyFormatOne("%" + core + "s", s.c_str());
+            break;
+        }
+        default:
+            break;
+        }
+        i = j;
     }
 
-    for (auto& arg : m_params.kwParams)
-    {
-        Apply<FormatArgumentConverter>(arg.second->Evaluate(context), &context, store, arg.first);
-    }
-
-    return InternalValue(fmt::vformat(AsString(baseVal), store));
+    return InternalValue(result);
 }
 
 class XmlAttrPrinter : public visitors::BaseVisitor<std::string>

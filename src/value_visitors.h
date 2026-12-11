@@ -12,6 +12,8 @@
 
 #include <iostream>
 #include <cmath>
+#include <charconv>
+#include <cstdio>
 #include <limits>
 #include <utility>
 #include <typeinfo>
@@ -143,6 +145,231 @@ struct BaseVisitor
     }
 };
 
+//! Python float.__repr__ / str(float): shortest round-trip digits with
+//! CPython's fixed-vs-scientific notation thresholds (decpt <= -4 or
+//! decpt > 16 switches to scientific notation).
+inline std::string PythonFloatRepr(double v)
+{
+    if (std::isnan(v))
+        return "nan";
+    if (std::isinf(v))
+        return std::signbit(v) ? "-inf" : "inf";
+    if (v == 0.0)
+        return std::signbit(v) ? "-0.0" : "0.0";
+
+    char buf[64];
+    auto res = std::to_chars(buf, buf + sizeof(buf), v);
+    std::string s(buf, static_cast<size_t>(res.ptr - buf));
+
+    bool neg = false;
+    if (!s.empty() && s.front() == '-')
+    {
+        neg = true;
+        s.erase(s.begin());
+    }
+
+    int exp10 = 0;
+    std::string mant = s;
+    const auto ep = s.find_first_of("eE");
+    if (ep != std::string::npos)
+    {
+        exp10 = std::atoi(s.c_str() + ep + 1);
+        mant = s.substr(0, ep);
+    }
+
+    std::string digits;
+    int fracLen = 0;
+    const auto dot = mant.find('.');
+    if (dot == std::string::npos)
+    {
+        digits = mant;
+    }
+    else
+    {
+        digits = mant.substr(0, dot) + mant.substr(dot + 1);
+        fracLen = static_cast<int>(mant.size() - dot - 1);
+    }
+
+    const auto nz = digits.find_first_not_of('0');
+    if (nz == std::string::npos)
+        digits = "0";
+    else if (nz != 0)
+        digits.erase(0, nz);
+
+    // value = digits * 10^(exp10 - fracLen); decpt is the position of
+    // the decimal point relative to the digit string.
+    const int k = static_cast<int>(digits.size());
+    const int decpt = k + exp10 - fracLen;
+
+    std::string out;
+    if (decpt <= -4 || decpt > 16)
+    {
+        out.push_back(digits.front());
+        if (k > 1)
+        {
+            out.push_back('.');
+            out.append(digits, 1, std::string::npos);
+        }
+        const int e = decpt - 1;
+        out.push_back('e');
+        out.push_back(e < 0 ? '-' : '+');
+        const int ae = e < 0 ? -e : e;
+        if (ae < 10)
+            out.push_back('0');
+        out += std::to_string(ae);
+    }
+    else if (decpt <= 0)
+    {
+        out = "0." + std::string(static_cast<size_t>(-decpt), '0') + digits;
+    }
+    else if (decpt >= k)
+    {
+        out = digits + std::string(static_cast<size_t>(decpt - k), '0') + ".0";
+    }
+    else
+    {
+        out = digits.substr(0, static_cast<size_t>(decpt)) + "." +
+              digits.substr(static_cast<size_t>(decpt));
+    }
+
+    if (neg)
+        out.insert(out.begin(), '-');
+    return out;
+}
+
+inline void AppendPyStringReprNarrow(std::string& out, nonstd::string_view str)
+{
+    char quote = '\'';
+    if (str.find('\'') != nonstd::string_view::npos &&
+        str.find('"') == nonstd::string_view::npos)
+        quote = '"';
+
+    out.push_back(quote);
+    for (char ch : str)
+    {
+        switch (ch)
+        {
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (ch == quote)
+            {
+                out.push_back('\\');
+                out.push_back(ch);
+            }
+            else if (static_cast<unsigned char>(ch) < 0x20 || ch == 0x7f)
+            {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "\\x%02x",
+                              static_cast<unsigned char>(ch));
+                out += buf;
+            }
+            else
+            {
+                out.push_back(ch);
+            }
+        }
+    }
+    out.push_back(quote);
+}
+
+template<typename CharT>
+inline void AppendPyStringRepr(std::string& out, nonstd::basic_string_view<CharT> str)
+{
+    if constexpr (std::is_same<CharT, char>::value)
+    {
+        AppendPyStringReprNarrow(out, str);
+    }
+    else
+    {
+        auto conv = ConvertString<std::string>(
+            std::basic_string<CharT>(str.begin(), str.end()));
+        AppendPyStringReprNarrow(out, nonstd::string_view(conv.data(), conv.size()));
+    }
+}
+
+template<typename CharT>
+inline void AppendPyStringRepr(std::string& out, const std::basic_string<CharT>& str)
+{
+    AppendPyStringRepr(out, nonstd::basic_string_view<CharT>(str));
+}
+
+inline void AppendPyRepr(std::string& out, const InternalValue& val);
+
+//! Python repr() rendering for container/scalar values — used by
+//! {{ }} output of lists/dicts and by the |string filter.
+struct PyReprVisitor
+{
+    explicit PyReprVisitor(std::string* out) : m_out(out) {}
+
+    void operator()(bool v) const { m_out->append(v ? "True" : "False"); }
+    void operator()(int64_t v) const { m_out->append(std::to_string(v)); }
+    void operator()(double v) const { m_out->append(PythonFloatRepr(v)); }
+    void operator()(const NoneValue&) const { m_out->append("None"); }
+    void operator()(const EmptyValue&) const {}
+
+    template<typename CharT>
+    void operator()(const std::basic_string<CharT>& str) const
+    {
+        AppendPyStringRepr(*m_out, str);
+    }
+    template<typename CharT>
+    void operator()(const nonstd::basic_string_view<CharT>& str) const
+    {
+        AppendPyStringRepr(*m_out, str);
+    }
+
+    void operator()(const ListAdapter& list) const
+    {
+        m_out->push_back('[');
+        bool first = true;
+        for (const auto& item : list)
+        {
+            if (!first)
+                m_out->append(", ");
+            first = false;
+            AppendPyRepr(*m_out, item);
+        }
+        m_out->push_back(']');
+    }
+
+    void operator()(const MapAdapter& map) const
+    {
+        m_out->push_back('{');
+        bool first = true;
+        for (const auto& key : map.GetKeys())
+        {
+            if (!first)
+                m_out->append(", ");
+            first = false;
+            AppendPyStringRepr(*m_out, nonstd::string_view(key));
+            m_out->append(": ");
+            AppendPyRepr(*m_out, map.GetValueByName(key));
+        }
+        m_out->push_back('}');
+    }
+
+    void operator()(const KeyValuePair& pair) const
+    {
+        m_out->push_back('(');
+        AppendPyStringRepr(*m_out, nonstd::string_view(pair.key));
+        m_out->append(", ");
+        AppendPyRepr(*m_out, pair.value);
+        m_out->push_back(')');
+    }
+
+    template<typename T>
+    void operator()(const T&) const {}
+
+    std::string* m_out;
+};
+
+inline void AppendPyRepr(std::string& out, const InternalValue& val)
+{
+    Apply<PyReprVisitor>(val, &out);
+}
 
 template<typename CharT>
 struct ValueRendererBase
@@ -165,6 +392,7 @@ struct ValueRendererBase
     }
 
     void operator()(const EmptyValue&) const {}
+    void operator()(const NoneValue&) const {}
     void operator()(const ValuesList&) const {}
     void operator()(const ValuesMap&) const {}
     void operator()(const GenericMap&) const {}
@@ -206,13 +434,13 @@ void ValueRendererBase<wchar_t>::operator()(const T& val) const
 template<>
 inline void ValueRendererBase<char>::operator()(double val) const
 {
-    fmt::format_to(GetOs(), "{:.8g}", val);
+    m_os->append(PythonFloatRepr(val));
 }
 
 template<>
 inline void ValueRendererBase<wchar_t>::operator()(double val) const
 {
-    fmt::format_to(GetOs(), L"{:.8g}", val);
+    m_os->append(ConvertString<std::wstring>(PythonFloatRepr(val)));
 }
 
 struct InputValueConvertor
@@ -351,6 +579,25 @@ struct ValueRenderer<char> : ValueRendererBase<char>
         // Match Python/Jinja2 rendering of booleans.
         m_os->append(val ? "True" : "False");
     }
+    void operator()(const NoneValue&) const
+    {
+        m_os->append("None");
+    }
+    void operator()(const ListAdapter& val) const
+    {
+        // Python renders sequences/dicts with repr() semantics.
+        std::string s;
+        PyReprVisitor visitor(&s);
+        visitor(val);
+        m_os->append(s);
+    }
+    void operator()(const MapAdapter& val) const
+    {
+        std::string s;
+        PyReprVisitor visitor(&s);
+        visitor(val);
+        m_os->append(s);
+    }
 };
 
 template<>
@@ -374,6 +621,24 @@ struct ValueRenderer<wchar_t> : ValueRendererBase<wchar_t>
     {
         // Match Python/Jinja2 rendering of booleans.
         m_os->append(val ? L"True" : L"False");
+    }
+    void operator()(const NoneValue&) const
+    {
+        m_os->append(L"None");
+    }
+    void operator()(const ListAdapter& val) const
+    {
+        std::string s;
+        PyReprVisitor visitor(&s);
+        visitor(val);
+        m_os->append(ConvertString<std::wstring>(s));
+    }
+    void operator()(const MapAdapter& val) const
+    {
+        std::string s;
+        PyReprVisitor visitor(&s);
+        visitor(val);
+        m_os->append(ConvertString<std::wstring>(s));
     }
 };
 
@@ -516,6 +781,21 @@ struct UnaryOperation : BaseVisitor<InternalValue>
         return result;
     }
 
+    InternalValue operator() (const NoneValue&) const
+    {
+        InternalValue result;
+        switch (m_oper)
+        {
+        case jinja2::UnaryExpression::LogicalNot:
+            result = true;
+            break;
+        default:
+            break;
+        }
+
+        return result;
+    }
+
     UnaryExpression::Operation m_oper;
 };
 
@@ -555,12 +835,18 @@ struct BinaryMathOperation : BaseVisitor<>
             result = left / right;
             break;
         case jinja2::BinaryExpression::DivReminder:
-            result = std::remainder(left, right);
+        {
+            // Python '%' has the sign of the divisor.
+            double r = std::fmod(left, right);
+            if (r != 0 && ((r < 0) != (right < 0)))
+                r += right;
+            result = r;
             break;
+        }
         case jinja2::BinaryExpression::DivInteger:
         {
-            double val = left / right;
-            result = val < 0 ? ceil(val) : floor(val);
+            // Python '//' is floor division and stays a float.
+            result = std::floor(left / right);
             break;
         }
         case jinja2::BinaryExpression::Pow:
@@ -606,13 +892,37 @@ struct BinaryMathOperation : BaseVisitor<>
             result = left * right;
             break;
         case jinja2::BinaryExpression::DivInteger:
-            result = left / right;
+        {
+            // Python '//' is floor division (C++ '/' truncates).
+            int64_t q = left / right;
+            if ((left % right != 0) && ((left < 0) != (right < 0)))
+                --q;
+            result = q;
             break;
-        case jinja2::BinaryExpression::Div:
+        }
         case jinja2::BinaryExpression::DivReminder:
-        case jinja2::BinaryExpression::Pow:
+        {
+            // Python '%' has the sign of the divisor.
+            int64_t r = left % right;
+            if (r != 0 && ((r < 0) != (right < 0)))
+                r += right;
+            result = r;
+            break;
+        }
+        case jinja2::BinaryExpression::Div:
             result = this->operator ()(static_cast<double>(left), static_cast<double>(right));
             break;
+        case jinja2::BinaryExpression::Pow:
+        {
+            // Python int**int yields int for non-negative exponents and
+            // float otherwise (2**3 == 8, 2**-1 == 0.5).
+            double p = std::pow(static_cast<double>(left), static_cast<double>(right));
+            if (right >= 0 && std::abs(p) <= static_cast<double>(std::numeric_limits<int64_t>::max()))
+                result = static_cast<int64_t>(p);
+            else
+                result = p;
+            break;
+        }
         case jinja2::BinaryExpression::LogicalEq:
             result = left == right;
             break;
@@ -911,6 +1221,103 @@ struct BinaryMathOperation : BaseVisitor<>
         return result;
     }
 
+    // Python bool/int/float intercomparison: True == 1, False == 0.0.
+    ResultType operator() (bool left, int64_t right) const
+    {
+        return this->operator ()(static_cast<int64_t>(left), right);
+    }
+
+    ResultType operator() (int64_t left, bool right) const
+    {
+        return this->operator ()(left, static_cast<int64_t>(right));
+    }
+
+    ResultType operator() (bool left, double right) const
+    {
+        return this->operator ()(static_cast<double>(left ? 1 : 0), right);
+    }
+
+    ResultType operator() (double left, bool right) const
+    {
+        return this->operator ()(left, static_cast<double>(right ? 1 : 0));
+    }
+
+    // 'none' is only equal to itself.
+    ResultType operator() (const NoneValue&, const NoneValue&) const
+    {
+        switch (m_oper)
+        {
+        case jinja2::BinaryExpression::LogicalEq:
+            return InternalValue(true);
+        case jinja2::BinaryExpression::LogicalNe:
+            return InternalValue(false);
+        default:
+            return InternalValue();
+        }
+    }
+
+    ResultType operator() (EmptyValue, NoneValue) const
+    {
+        switch (m_oper)
+        {
+        case jinja2::BinaryExpression::LogicalEq:
+            return InternalValue(false);
+        case jinja2::BinaryExpression::LogicalNe:
+            return InternalValue(true);
+        default:
+            return InternalValue();
+        }
+    }
+
+    ResultType operator() (NoneValue, EmptyValue) const
+    {
+        return this->operator ()(EmptyValue(), NoneValue());
+    }
+
+    template<typename T>
+    ResultType operator() (const NoneValue&, const T&) const
+    {
+        switch (m_oper)
+        {
+        case jinja2::BinaryExpression::LogicalEq:
+            return InternalValue(false);
+        case jinja2::BinaryExpression::LogicalNe:
+            return InternalValue(true);
+        default:
+            return InternalValue();
+        }
+    }
+
+    template<typename T>
+    ResultType operator() (const T&, const NoneValue&) const
+    {
+        switch (m_oper)
+        {
+        case jinja2::BinaryExpression::LogicalEq:
+            return InternalValue(false);
+        case jinja2::BinaryExpression::LogicalNe:
+            return InternalValue(true);
+        default:
+            return InternalValue();
+        }
+    }
+
+    // Mismatched-type comparisons yield Python-style False/True for
+    // equality tests and empty (falsy) for everything else.
+    template<typename T, typename U>
+    ResultType operator() (T&&, U&&) const
+    {
+        switch (m_oper)
+        {
+        case jinja2::BinaryExpression::LogicalEq:
+            return InternalValue(false);
+        case jinja2::BinaryExpression::LogicalNe:
+            return InternalValue(true);
+        default:
+            return InternalValue();
+        }
+    }
+
     BinaryExpression::Operation m_oper;
     BinaryExpression::CompareType m_compType;
 };
@@ -926,7 +1333,8 @@ struct BooleanEvaluator : BaseVisitor<bool>
 
     bool operator() (double val) const
     {
-        return fabs(val) < std::numeric_limits<double>::epsilon();
+        // Python bool(float): any nonzero (incl. NaN) is truthy.
+        return std::isnan(val) || val != 0.0;
     }
 
     bool operator() (bool val) const

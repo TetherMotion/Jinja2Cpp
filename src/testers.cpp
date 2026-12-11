@@ -1,6 +1,8 @@
 #include "testers.h"
 #include "value_visitors.h"
 
+#include <cmath>
+
 namespace jinja2
 {
 
@@ -20,7 +22,15 @@ struct TesterFactory
 };
 
 std::unordered_map<std::string, IsExpression::TesterFactoryFn> s_testers = {
+    {"boolean", TesterFactory<testers::ValueTester>::MakeCreator(testers::ValueTester::IsBooleanMode)},
+    {"callable", TesterFactory<testers::ValueTester>::MakeCreator(testers::ValueTester::IsCallableMode)},
     {"defined", TesterFactory<testers::ValueTester>::MakeCreator(testers::ValueTester::IsDefinedMode)},
+    {"divisibleby", TesterFactory<testers::ValueTester>::MakeCreator(testers::ValueTester::IsDivisibleByMode)},
+    {"filter", TesterFactory<testers::ValueTester>::MakeCreator(testers::ValueTester::IsFilterMode)},
+    {"float", TesterFactory<testers::ValueTester>::MakeCreator(testers::ValueTester::IsFloatMode)},
+    {"integer", TesterFactory<testers::ValueTester>::MakeCreator(testers::ValueTester::IsIntegerMode)},
+    {"none", TesterFactory<testers::ValueTester>::MakeCreator(testers::ValueTester::IsNoneMode)},
+    {"sameas", TesterFactory<testers::ValueTester>::MakeCreator(testers::ValueTester::IsSameAsMode)},
     {"startsWith", &TesterFactory<testers::StartsWith>::Create},
     {"eq", TesterFactory<testers::Comparator>::MakeCreator(BinaryExpression::LogicalEq)},
     {"==", TesterFactory<testers::Comparator>::MakeCreator(BinaryExpression::LogicalEq)},
@@ -103,12 +113,26 @@ ValueTester::ValueTester(TesterParams params, ValueTester::Mode mode)
 {
     switch (m_mode)
     {
+    case IsBooleanMode:
+        break;
+    case IsCallableMode:
+        break;
     case IsDefinedMode:
+        break;
+    case IsDivisibleByMode:
+        ParseParams({{"value", true}}, params);
         break;
     case IsEvenMode:
         break;
+    case IsFilterMode:
+        ParseParams({{"name", true}}, params);
+        break;
+    case IsFloatMode:
+        break;
     case IsInMode:
         ParseParams({{"seq", true}}, params);
+        break;
+    case IsIntegerMode:
         break;
     case IsIterableMode:
         break;
@@ -116,9 +140,14 @@ ValueTester::ValueTester(TesterParams params, ValueTester::Mode mode)
         break;
     case IsMappingMode:
         break;
+    case IsNoneMode:
+        break;
     case IsNumberMode:
         break;
     case IsOddMode:
+        break;
+    case IsSameAsMode:
+        ParseParams({{"other", true}}, params);
         break;
     case IsSequenceMode:
         break;
@@ -135,6 +164,7 @@ ValueTester::ValueTester(TesterParams params, ValueTester::Mode mode)
 enum class ValueKind
 {
     Empty,
+    None,
     Boolean,
     String,
     Integer,
@@ -153,6 +183,10 @@ struct ValueKindGetter : visitors::BaseVisitor<ValueKind>
     ValueKind operator()(const EmptyValue&) const
     {
         return ValueKind::Empty;
+    }
+    ValueKind operator()(const NoneValue&) const
+    {
+        return ValueKind::None;
     }
     ValueKind operator()(bool) const
     {
@@ -229,6 +263,51 @@ bool ValueTester::Test(const InternalValue& baseVal, RenderContext& context)
 
     switch (m_mode)
     {
+    case IsBooleanMode:
+        result = valKind == ValueKind::Boolean;
+        break;
+    case IsCallableMode:
+        result = valKind == ValueKind::Callable || valKind == ValueKind::Renderer;
+        break;
+    case IsFloatMode:
+        result = valKind == ValueKind::Double;
+        break;
+    case IsIntegerMode:
+        result = valKind == ValueKind::Integer;
+        break;
+    case IsNoneMode:
+        result = valKind == ValueKind::None;
+        break;
+    case IsSameAsMode:
+    {
+        auto other = GetArgumentValue("other", context);
+        InternalValue cmpRes = Apply2<visitors::BinaryMathOperation>(baseVal, other, BinaryExpression::LogicalEq);
+        result = ConvertToBool(cmpRes);
+        // Python sameas is identity, not equality: numbers compare by
+        // value only for the same type; None only matches None.
+        if (valKind == ValueKind::None)
+            result = Apply<ValueKindGetter>(other) == ValueKind::None;
+        break;
+    }
+    case IsDivisibleByMode:
+    {
+        auto div = GetArgumentValue("value", context);
+        auto divKind = Apply<ValueKindGetter>(div);
+        if ((valKind == ValueKind::Integer || valKind == ValueKind::Double) &&
+            (divKind == ValueKind::Integer || divKind == ValueKind::Double))
+        {
+            double d = ConvertToDouble(div);
+            if (d != 0.0)
+            {
+                double v = ConvertToDouble(baseVal);
+                result = std::fmod(v, d) == 0.0;
+            }
+        }
+        break;
+    }
+    case IsFilterMode:
+        result = valKind == ValueKind::Callable || valKind == ValueKind::Renderer;
+        break;
     case IsIterableMode:
         result = valKind == ValueKind::List || valKind == ValueKind::Map;
         break;
